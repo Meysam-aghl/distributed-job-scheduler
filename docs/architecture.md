@@ -95,6 +95,7 @@ CREATE TABLE jobs (
     next_run_at        timestamptz NOT NULL,           -- MUTATES (poll predicate + retry backoff)
     scheduled_for      timestamptz NOT NULL,           -- STABLE ordering key (FIFO fairness)
     claim_expires_at   timestamptz NULL,               -- lease; set while IN_FLIGHT
+    delivery_attempts  int         NOT NULL DEFAULT 0, -- lease-recovery redeliveries (≠ execution failures)
 
     -- execution retry policy --
     execution_attempts int         NOT NULL DEFAULT 0,
@@ -143,8 +144,18 @@ Notes:
 - `next_run_at` mutates (retry backoff) → never use it for ordering.
 - `scheduled_for` is stable across retries → used as the `ORDER BY` key so a
   heavily-retried job keeps its place in line and doesn't starve others.
-- `occurrence_id` = the worker's dedup key. Same `(job_id, scheduled_time)` re-published
-  after a crash carries the **same** `occurrence_id`, so the worker can drop the dupe.
+- `occurrence_id` = the worker's dedup key, **deterministically derived** (never random)
+  from `(job_id, scheduled_for, execution_attempts)` as a name-based UUID — see §6.1. Equal
+  inputs map to equal ids across instances and restarts, so any re-dispatch of the *same
+  logical attempt* carries the **same** `occurrence_id` and the worker drops the dupe:
+  - relay re-publishes the same outbox row after a crash → same id (the row persists it);
+  - the **recovery sweep** re-dispatches an attempt whose result was lost → same id, because
+    recovery does **not** bump `execution_attempts` (see §7.5);
+  - a genuine `FAILED` result bumps `execution_attempts` → a **new** id → the worker re-runs.
+- `delivery_attempts` bounds lease-recovery redeliveries so a job that *always* times out
+  (never returns a result) is eventually dead-lettered. Kept separate from `execution_attempts`
+  so a lost result is never miscounted as an execution failure — the same two-counter
+  discipline as `publish_attempts` vs `execution_attempts`.
 
 ---
 
@@ -175,6 +186,51 @@ Result (worker → scheduler, on `jobs.results`):
 { "occurrenceId":"uuid", "jobId":"uuid", "outcome":"SUCCEEDED|FAILED", "error":"..." }
 ```
 
+### 6.1 Worker contract: deterministic occurrence id + idempotent consumption
+
+The worker is a **separate system** (out of scope for this repo); this section is the
+contract it must honor for the at-least-once guarantee to be safe. Delivery is at-least-once,
+so the *same* message can arrive more than once (relay re-publish, or a recovery-sweep
+redelivery after a lost result). Workers therefore **must be idempotent on `occurrenceId`**.
+
+**How `occurrenceId` is generated (scheduler side).** It is *not* random. The poller derives
+it deterministically when it claims a job:
+
+```
+occurrenceId = uuidv3( "job-occurrence:" + jobId + ":" + epochMillis(scheduledFor) + ":" + executionAttempts )
+```
+
+so `(jobId, scheduledFor, executionAttempts)` always maps to the same id. One `occurrenceId`
+== **one logical execution attempt**. A redelivery of that attempt reuses the id; a genuine
+retry (real `FAILED`, which bumps `executionAttempts`) gets a new id. The worker does not need
+to recompute this — it just treats the received `occurrenceId` as an opaque dedup key.
+
+**Required worker behavior (idempotent consumer).** The worker keeps its own dedup store,
+e.g. `processed_occurrences(occurrence_id PK, state, result_payload)`, and on every delivery
+looks up `occurrence_id` *before* doing any work:
+
+| Lookup result        | Worker action                                                            |
+|----------------------|--------------------------------------------------------------------------|
+| **not present**      | Genuinely new → mark `IN_PROGRESS`, execute, store the outcome, emit the result. |
+| **`SUCCEEDED`**      | **Do not re-run.** Re-emit the stored `SUCCEEDED` result, then ack.      |
+| **`FAILED`**         | **Do not re-run.** Re-emit the stored `FAILED` result.                   |
+| **`IN_PROGRESS`**    | A concurrent/previous delivery is still running → drop this duplicate.    |
+
+The key point: on a duplicate the worker **re-emits its previous result; it never re-executes
+and never re-publishes the job.** Re-emitting is mandatory — the reason a redelivery happened
+is usually that the first result was lost, so the worker must resend it or the job stays stuck
+`IN_FLIGHT` until its `delivery_attempts` cap dead-letters it.
+
+**Why the scheduler relies on this.** After a lease expires the scheduler cannot distinguish
+"worker died mid-run" from "worker succeeded but the result was lost", so it re-dispatches the
+same `occurrenceId` (§7.5). The worker's dedup is what turns that unavoidable redelivery into a
+no-op when the work was already done.
+
+> **Recommended (belt-and-suspenders):** for side effects that must never double-fire, also
+> guard at the *business* level (e.g. "is invoice #123 already charged?"). The `occurrence_id`
+> store covers messaging-layer duplicates; a business key also covers the worker committing its
+> side effect but losing its *own* dedup write.
+
 ---
 
 ## 7. Runtime flows & exact queries
@@ -199,14 +255,16 @@ WHERE  id IN (
 )
 RETURNING *;
 
+-- one outbox row per claimed job; occurrence_id is DERIVED IN APP CODE (not gen_random_uuid)
+-- as occurrence_id = uuidv3("job-occurrence:" || id || ':' || epoch_ms(scheduled_for) || ':' || execution_attempts)
 INSERT INTO outbox (job_id, occurrence_id, job_type, payload, scheduled_time)
-SELECT id, gen_random_uuid(), job_type, payload, scheduled_for
-FROM   jobs WHERE id = ANY(:claimedIds);
+VALUES (:jobId, :occurrenceId, :jobType, :payload, :scheduledFor);
 -- TX COMMIT
 ```
 
 The single-statement `UPDATE … WHERE id IN (SELECT … FOR UPDATE SKIP LOCKED) RETURNING *`
-both selects and transitions in one atomic round trip.
+both selects and transitions in one atomic round trip. The poller computes each
+`occurrence_id` deterministically from the claimed row (see §6.1) before inserting it.
 
 ### 7.3 Relay (dispatch reliability)
 
@@ -254,7 +312,13 @@ WHERE id=:jobId AND status='IN_FLIGHT' AND execution_attempts + 1 >= max_attempt
 
 ### 7.5 Recovery Sweep (lease expiry — jobs stuck IN_FLIGHT)
 
-A worker died or its result was lost. Treat exactly like a synthetic `FAILED` result.
+A worker died, **or it succeeded but its result was lost**. The scheduler cannot tell these
+apart, so it must re-dispatch — but it must **not** count the lease expiry as an execution
+failure. Re-activating the job *without* touching `execution_attempts` means the next claim
+re-derives the **same** `occurrence_id` (§6.1), so a worker that already ran the attempt
+dedupes the redelivery instead of executing twice. Runaway redeliveries (a job that always
+times out without ever returning a result) are bounded by the separate `delivery_attempts`
+counter, which dead-letters the job once it exceeds its cap.
 
 ```sql
 SELECT id FROM jobs
@@ -262,8 +326,27 @@ WHERE  status = 'IN_FLIGHT' AND claim_expires_at < now()
 ORDER  BY claim_expires_at ASC
 LIMIT  :batch
 FOR UPDATE SKIP LOCKED;
--- then apply the same backoff/exhaustion logic as §7.4 FAILED
+
+-- redeliver: same occurrence (execution_attempts UNCHANGED), bump only the delivery counter
+UPDATE jobs
+SET    status = 'ACTIVE',
+       delivery_attempts = delivery_attempts + 1,
+       next_run_at = now(),
+       claim_expires_at = NULL,
+       updated_at = now()
+WHERE  id = :jobId AND status = 'IN_FLIGHT' AND delivery_attempts + 1 <= :maxDeliveries;
+
+-- delivery cap exhausted → terminal + dead letter (a job that never returns a result)
+UPDATE jobs
+SET    status = 'FAILED', last_status = 'FAILED', last_error = 'delivery attempts exhausted',
+       claim_expires_at = NULL, updated_at = now()
+WHERE  id = :jobId AND status = 'IN_FLIGHT' AND delivery_attempts + 1 > :maxDeliveries;
 ```
+
+> **Why not "treat as a synthetic FAILED"?** That would bump `execution_attempts`, change the
+> derived `occurrence_id`, and defeat dedup — a worker that *did* succeed would re-run on the
+> lost-result path. Execution failures (real `FAILED` from the worker) and delivery failures
+> (lease expiry) are two different domains and get two different counters.
 
 ---
 
@@ -276,7 +359,8 @@ FOR UPDATE SKIP LOCKED;
      │ result FAILED                 │  │  └─ lease expired (worker lost) ─┐
      │ (attempt < max)               │  │                                  │
      └───────────────────────────────┘  │   ──────────────────────────────┘
-         next_run_at = now+backoff       │            treated as FAILED
+         next_run_at = now+backoff       │       redeliver: SAME occurrence,
+         execution_attempts++            │       delivery_attempts++ (≠ FAILED)
                                          │
         result SUCCEEDED ────────────────┼──▶ COMPLETED  (terminal)
         result FAILED (attempt = max) ───┴──▶ FAILED → DLQ (terminal)
@@ -296,6 +380,9 @@ FOR UPDATE SKIP LOCKED;
   live jobs; if not, `version` can be dropped.
 - **Lease duration:** start at a value ≥ the worst-case worker execution time
   (placeholder 5 min); tune per job_type later.
+- **`delivery_attempts` cap (`:maxDeliveries`):** how many lease-recovery redeliveries a job
+  may accumulate before it is dead-lettered as "never returns a result" (§7.5). Distinct from
+  `max_attempts` (execution retries). Placeholder value pending; tune once recovery is built.
 
 ---
 

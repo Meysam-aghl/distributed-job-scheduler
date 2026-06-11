@@ -14,6 +14,7 @@ CREATE TABLE jobs (
     next_run_at        timestamptz  NOT NULL,               -- mutates (poll predicate / retry backoff)
     scheduled_for      timestamptz  NOT NULL,               -- stable FIFO ordering key
     claim_expires_at   timestamptz,                         -- lease while IN_FLIGHT
+    delivery_attempts  int          NOT NULL DEFAULT 0,     -- lease-recovery redeliveries (NOT execution failures)
 
     -- execution retry policy --
     execution_attempts int          NOT NULL DEFAULT 0,

@@ -1,5 +1,6 @@
 package com.aghlmand.job_scheduler.domain.model;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.UUID;
 
@@ -10,7 +11,19 @@ import java.util.UUID;
  * and deletes it on broker confirm. Pure domain — no framework concerns.
  *
  * <p>{@code occurrenceId} is the idempotency key workers dedupe on, since delivery is
- * at-least-once.
+ * at-least-once. It is <strong>deterministically derived</strong> from
+ * {@code (jobId, scheduledFor, executionAttempts)} — never random — so that any re-dispatch
+ * of the <em>same logical execution attempt</em> reproduces the <em>same</em> id:
+ * <ul>
+ *   <li>A lease-expiry recovery re-dispatches the same attempt ({@code executionAttempts}
+ *       unchanged) → same {@code occurrenceId} → a worker that already ran it drops the
+ *       dupe instead of executing twice.</li>
+ *   <li>A genuine execution failure bumps {@code executionAttempts} → a new
+ *       {@code occurrenceId} → the worker treats it as a fresh attempt and re-runs.</li>
+ * </ul>
+ * This only prevents lost-result reprocessing if the recovery sweep does <em>not</em> count
+ * lease-expiry as an execution failure (it must leave {@code executionAttempts} untouched and
+ * bound runaway redeliveries with a separate {@code delivery_attempts} counter).
  *
  * <p>Two shapes share this type:
  * <ul>
@@ -43,20 +56,36 @@ public final class OutboxMessage {
     }
 
     /**
-     * Build the outbox entry for a freshly claimed job occurrence, minting a new
-     * {@code occurrenceId}. {@code scheduledTime} uses the job's stable {@code scheduledFor}
-     * so the occurrence carries a consistent logical fire time. Not yet persisted, so its
-     * {@code id} is {@code null} and {@code publishAttempts} is 0.
+     * Build the outbox entry for a freshly claimed job occurrence, deterministically deriving
+     * its {@code occurrenceId} from the job's identity, stable {@code scheduledFor}, and current
+     * {@code executionAttempts} (see {@link #deriveOccurrenceId}). {@code scheduledTime} uses the
+     * job's stable {@code scheduledFor} so the occurrence carries a consistent logical fire time.
+     * Not yet persisted, so its {@code id} is {@code null} and {@code publishAttempts} is 0.
      */
     public static OutboxMessage forClaimedJob(Job job) {
         return new OutboxMessage(
                 null,
                 job.getId(),
-                UUID.randomUUID(),
+                deriveOccurrenceId(job.getId(), job.getScheduledFor(), job.getExecutionAttempts()),
                 job.getJobType(),
                 job.getPayload(),
                 job.getScheduledFor(),
                 0);
+    }
+
+    /**
+     * Derive the stable, deterministic {@code occurrenceId} for one logical execution attempt.
+     * The same {@code (jobId, scheduledFor, executionAttempts)} always yields the same UUID, so a
+     * recovery re-dispatch of an attempt a worker already ran carries the same key and is deduped;
+     * a genuine retry (which bumps {@code executionAttempts}) yields a new key and re-runs.
+     *
+     * <p>Uses a name-based (type-3) UUID over a canonical string. Not cryptographic — it is only
+     * an idempotency key, and equal inputs must map to equal outputs across instances and restarts.
+     */
+    static UUID deriveOccurrenceId(UUID jobId, Instant scheduledFor, int executionAttempts) {
+        String canonical = "job-occurrence:" + jobId + ':' + scheduledFor.toEpochMilli()
+                + ':' + executionAttempts;
+        return UUID.nameUUIDFromBytes(canonical.getBytes(StandardCharsets.UTF_8));
     }
 
     /** Reconstruct a persisted outbox row read back by the relay (with its id and counter). */
