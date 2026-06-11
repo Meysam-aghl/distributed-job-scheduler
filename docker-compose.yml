@@ -1,0 +1,52 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: job-scheduler-postgres
+    environment:
+      POSTGRES_DB: job_scheduler
+      POSTGRES_USER: job_scheduler
+      POSTGRES_PASSWORD: job_scheduler
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  rabbitmq:
+    image: rabbitmq:4-management
+    container_name: job-scheduler-rabbitmq
+    ports:
+      - "5672:5672"     # AMQP
+      - "15672:15672"   # management UI
+    volumes:
+      - rabbitmqdata:/var/lib/rabbitmq
+
+  # ---- application: ONE image, two runtime roles (see docs/architecture.md §11) ----
+  # Both services build/run the same image; only SPRING_PROFILES_ACTIVE differs. Scale a
+  # role independently with: docker compose up --scale scheduler=3
+  scheduler:
+    build: .
+    image: job-scheduler:local
+    environment:
+      SPRING_PROFILES_ACTIVE: scheduler
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/job_scheduler
+      SPRING_RABBITMQ_HOST: rabbitmq
+    ports:
+      - "8080:8080"     # Job API
+    depends_on:
+      - postgres
+      - rabbitmq
+
+  consumer:
+    build: .
+    image: job-scheduler:local
+    environment:
+      SPRING_PROFILES_ACTIVE: consumer
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/job_scheduler
+      SPRING_RABBITMQ_HOST: rabbitmq
+    depends_on:
+      - postgres
+      - rabbitmq
+
+volumes:
+  pgdata:
+  rabbitmqdata:
