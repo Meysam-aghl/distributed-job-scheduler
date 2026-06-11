@@ -4,9 +4,6 @@ import com.aghlmand.job_scheduler.adapter.in.web.dto.CreateJobRequest;
 import com.aghlmand.job_scheduler.adapter.in.web.dto.JobResponse;
 import com.aghlmand.job_scheduler.application.port.in.CreateJobCommand;
 import com.aghlmand.job_scheduler.domain.model.Job;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.stereotype.Component;
 
 /** Maps between web DTOs and application/domain types. */

@@ -4,7 +4,7 @@ import com.aghlmand.job_scheduler.adapter.in.messaging.dto.JobResultMessage;
 import com.aghlmand.job_scheduler.application.port.in.ExecutionOutcome;
 import com.aghlmand.job_scheduler.application.port.in.HandleJobResultUseCase;
 import com.aghlmand.job_scheduler.application.port.in.JobResultCommand;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
@@ -30,18 +30,18 @@ public class ResultConsumer {
     private static final Logger log = LoggerFactory.getLogger(ResultConsumer.class);
 
     private final HandleJobResultUseCase handleJobResult;
-    private final ObjectMapper objectMapper;
+    private final JsonMapper jsonMapper;
 
-    public ResultConsumer(HandleJobResultUseCase handleJobResult, ObjectMapper objectMapper) {
+    public ResultConsumer(HandleJobResultUseCase handleJobResult, JsonMapper jsonMapper) {
         this.handleJobResult = handleJobResult;
-        this.objectMapper = objectMapper;
+        this.jsonMapper = jsonMapper;
     }
 
     @RabbitListener(queues = "${scheduler.consumer.queue}")
     public void onResult(byte[] body) {
         JobResultCommand command;
         try {
-            JobResultMessage message = objectMapper.readValue(body, JobResultMessage.class);
+            JobResultMessage message = jsonMapper.readValue(body, JobResultMessage.class);
             command = toCommand(message);
         } catch (Exception e) {
             // Malformed / invalid: discarding (ack) is correct — requeueing would loop forever.

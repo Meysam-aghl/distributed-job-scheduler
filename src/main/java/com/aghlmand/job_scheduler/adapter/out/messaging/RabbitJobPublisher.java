@@ -2,8 +2,8 @@ package com.aghlmand.job_scheduler.adapter.out.messaging;
 
 import com.aghlmand.job_scheduler.application.port.out.JobPublisher;
 import com.aghlmand.job_scheduler.domain.model.OutboxMessage;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ObjectNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.amqp.core.Message;
@@ -40,16 +40,16 @@ public class RabbitJobPublisher implements JobPublisher {
     private static final Logger log = LoggerFactory.getLogger(RabbitJobPublisher.class);
 
     private final RabbitTemplate rabbitTemplate;
-    private final ObjectMapper objectMapper;
+    private final JsonMapper jsonMapper;
     private final String exchange;
     private final long confirmTimeoutMs;
 
     public RabbitJobPublisher(RabbitTemplate rabbitTemplate,
-                              ObjectMapper objectMapper,
+                              JsonMapper jsonMapper,
                               @Value("${scheduler.relay.exchange}") String exchange,
                               @Value("${scheduler.relay.confirm-timeout-ms}") long confirmTimeoutMs) {
         this.rabbitTemplate = rabbitTemplate;
-        this.objectMapper = objectMapper;
+        this.jsonMapper = jsonMapper;
         this.exchange = exchange;
         this.confirmTimeoutMs = confirmTimeoutMs;
     }
@@ -98,15 +98,15 @@ public class RabbitJobPublisher implements JobPublisher {
     }
 
     /** Build the forward message contract, embedding the opaque payload as raw JSON. */
-    private Message toAmqpMessage(OutboxMessage message) throws Exception {
-        ObjectNode root = objectMapper.createObjectNode();
+    private Message toAmqpMessage(OutboxMessage message) {
+        ObjectNode root = jsonMapper.createObjectNode();
         root.put("occurrenceId", message.getOccurrenceId().toString());
         root.put("jobId", message.getJobId().toString());
         root.put("jobType", message.getJobType());
-        root.set("payload", objectMapper.readTree(message.getPayload()));
+        root.set("payload", jsonMapper.readTree(message.getPayload()));
         root.put("scheduledTime", message.getScheduledTime().toString());
 
-        byte[] body = objectMapper.writeValueAsBytes(root);
+        byte[] body = jsonMapper.writeValueAsBytes(root);
 
         MessageProperties props = new MessageProperties();
         props.setContentType(MessageProperties.CONTENT_TYPE_JSON);
