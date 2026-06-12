@@ -7,6 +7,7 @@ import com.aghlmand.job_scheduler.application.port.in.JobResultCommand;
 import tools.jackson.databind.json.JsonMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.amqp.AmqpRejectAndDontRequeueException;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
@@ -19,9 +20,10 @@ import java.util.UUID;
  * {@link HandleJobResultUseCase}. Belongs to the {@code consumer} runtime role; gated by
  * {@code scheduler.consumer.enabled} (default on). See docs/architecture.md §11.
  *
- * <p>Parses the wire message itself (consistent with the publisher adapter). Poison messages
- * (unparseable / invalid) are logged and discarded so they don't requeue forever; transient
- * failures inside the use case propagate so the broker redelivers.
+ * <p>Parses the wire message itself (consistent with the publisher adapter). Permanently
+ * malformed messages are rejected <em>without</em> requeue so the broker dead-letters them to
+ * {@code jobs.results.dlq} (rather than looping or vanishing); transient failures inside the use
+ * case propagate so the broker redelivers, up to the queue's {@code x-delivery-limit}.
  */
 @Component
 @ConditionalOnProperty(name = "scheduler.consumer.enabled", matchIfMissing = true)
@@ -44,9 +46,10 @@ public class ResultConsumer {
             JobResultMessage message = jsonMapper.readValue(body, JobResultMessage.class);
             command = toCommand(message);
         } catch (Exception e) {
-            // Malformed / invalid: discarding (ack) is correct — requeueing would loop forever.
+            // Permanently malformed: reject without requeue so the broker dead-letters it to the
+            // results DLQ for inspection — requeueing would loop, dropping would lose evidence.
             log.error("event=result_rejected reason=unprocessable error={}", e.toString());
-            return;
+            throw new AmqpRejectAndDontRequeueException("unprocessable result message", e);
         }
         // Transient failures (DB/broker) propagate from here so the message is redelivered.
         handleJobResult.handle(command);

@@ -4,6 +4,7 @@ import com.aghlmand.job_scheduler.application.port.in.CreateJobUseCase;
 import com.aghlmand.job_scheduler.application.port.in.HandleJobResultUseCase;
 import com.aghlmand.job_scheduler.application.port.in.PollAndDispatchUseCase;
 import com.aghlmand.job_scheduler.application.port.in.RelayOutboxUseCase;
+import com.aghlmand.job_scheduler.application.port.out.DeadLetterRepository;
 import com.aghlmand.job_scheduler.application.port.out.JobPublisher;
 import com.aghlmand.job_scheduler.application.port.out.JobRepository;
 import com.aghlmand.job_scheduler.application.port.out.OutboxRepository;
@@ -61,8 +62,10 @@ public class UseCaseConfig {
 
     @Bean
     HandleJobResultUseCase handleJobResultUseCase(JobRepository jobRepository,
+                                                  DeadLetterRepository deadLetterRepository,
                                                   RetryPolicy retryPolicy,
                                                   TransactionRunner transactionRunner) {
-        return new HandleJobResultService(jobRepository, retryPolicy, transactionRunner);
+        return new HandleJobResultService(
+                jobRepository, deadLetterRepository, retryPolicy, transactionRunner);
     }
 }

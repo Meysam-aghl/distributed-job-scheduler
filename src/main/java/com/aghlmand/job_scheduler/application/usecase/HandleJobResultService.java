@@ -3,8 +3,10 @@ package com.aghlmand.job_scheduler.application.usecase;
 import com.aghlmand.job_scheduler.application.port.in.ExecutionOutcome;
 import com.aghlmand.job_scheduler.application.port.in.HandleJobResultUseCase;
 import com.aghlmand.job_scheduler.application.port.in.JobResultCommand;
+import com.aghlmand.job_scheduler.application.port.out.DeadLetterRepository;
 import com.aghlmand.job_scheduler.application.port.out.JobRepository;
 import com.aghlmand.job_scheduler.application.port.out.TransactionRunner;
+import com.aghlmand.job_scheduler.domain.model.DeadLetter;
 import com.aghlmand.job_scheduler.domain.model.Job;
 import com.aghlmand.job_scheduler.domain.model.JobStatus;
 import com.aghlmand.job_scheduler.domain.service.RetryPolicy;
@@ -21,21 +23,24 @@ import java.util.Optional;
  * is computed in the domain; the write is a guarded conditional update, so duplicate results or
  * a race with the recovery sweep collapse to a no-op (affected rows = 0 → {@code IGNORED}).
  *
- * <p>Phase 1: an exhausted job is marked {@code FAILED} only; the operator-facing dead-letter
- * record is added in a later phase. No framework dependencies; wired in from {@code config}.
+ * <p>On exhaustion the job is marked {@code FAILED} and an operator-facing dead-letter row is
+ * written in the same transaction. No framework dependencies; wired in from {@code config}.
  */
 public class HandleJobResultService implements HandleJobResultUseCase {
 
     private static final Logger log = LoggerFactory.getLogger(HandleJobResultService.class);
 
     private final JobRepository jobRepository;
+    private final DeadLetterRepository deadLetterRepository;
     private final RetryPolicy retryPolicy;
     private final TransactionRunner transactionRunner;
 
     public HandleJobResultService(JobRepository jobRepository,
+                                  DeadLetterRepository deadLetterRepository,
                                   RetryPolicy retryPolicy,
                                   TransactionRunner transactionRunner) {
         this.jobRepository = jobRepository;
+        this.deadLetterRepository = deadLetterRepository;
         this.retryPolicy = retryPolicy;
         this.transactionRunner = transactionRunner;
     }
@@ -77,7 +82,9 @@ public class HandleJobResultService implements HandleJobResultUseCase {
             if (jobRepository.failPermanently(job.getId(), command.error()) == 0) {
                 return ignoredConcurrent(job, command);
             }
-            log.warn("event=result_failed_exhausted jobId={} executionAttempts={} maxAttempts={} occurrenceId={}",
+            deadLetterRepository.save(DeadLetter.forExhaustedJob(
+                    job.getId(), job.getPayload(), command.error(), Instant.now()));
+            log.warn("event=result_dead_lettered jobId={} executionAttempts={} maxAttempts={} occurrenceId={}",
                     job.getId(), job.getExecutionAttempts() + 1, job.getMaxAttempts(), command.occurrenceId());
             return Disposition.FAILED_EXHAUSTED;
         }

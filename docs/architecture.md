@@ -172,7 +172,13 @@ Relay ──▶ [ jobs.exchange  (topic) ]
 - **Publisher confirms** (`publisher-confirm-type=correlated`): outbox row deleted only on ACK.
 - **Persistent** messages (`deliveryMode=2`) + **durable** queues.
 - **DLX** for worker-rejected messages.
-- `jobs.results` carries execution outcomes back to the scheduler (retry feedback).
+- `jobs.results` carries execution outcomes back to the scheduler (retry feedback). It is a
+  **quorum** queue with `x-delivery-limit`; after that many redeliveries (repeated transient
+  consumer failures) — or when the consumer rejects a permanently malformed message
+  (`AmqpRejectAndDontRequeueException`) — the broker dead-letters it to **`jobs.results.dlq`**
+  (via the default exchange, routing key = the DLQ name) for operator inspection. This is the
+  *broker-level* poison-message net, distinct from the *business-level* `job_dead_letter` table
+  written when a job's execution retries are exhausted (§4, §7.4).
 
 ### Message contracts
 

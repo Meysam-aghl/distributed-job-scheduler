@@ -3,13 +3,16 @@ package com.aghlmand.job_scheduler.application.usecase;
 import com.aghlmand.job_scheduler.application.port.in.ExecutionOutcome;
 import com.aghlmand.job_scheduler.application.port.in.HandleJobResultUseCase.Disposition;
 import com.aghlmand.job_scheduler.application.port.in.JobResultCommand;
+import com.aghlmand.job_scheduler.application.port.out.DeadLetterRepository;
 import com.aghlmand.job_scheduler.application.port.out.JobRepository;
 import com.aghlmand.job_scheduler.application.port.out.TransactionRunner;
+import com.aghlmand.job_scheduler.domain.model.DeadLetter;
 import com.aghlmand.job_scheduler.domain.model.Job;
 import com.aghlmand.job_scheduler.domain.model.JobStatus;
 import com.aghlmand.job_scheduler.domain.service.RetryPolicy;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 import java.time.Instant;
 import java.util.Optional;
@@ -37,17 +40,20 @@ class HandleJobResultServiceTest {
     private static final UUID OCCURRENCE_ID = UUID.fromString("00000000-0000-0000-0000-0000000000ff");
 
     private JobRepository jobRepository;
+    private DeadLetterRepository deadLetterRepository;
     private HandleJobResultService service;
 
     @BeforeEach
     void setUp() {
         jobRepository = mock(JobRepository.class);
+        deadLetterRepository = mock(DeadLetterRepository.class);
         // Zero-jitter RetryPolicy so retry timing is deterministic, plus a pass-through runner.
         RetryPolicy retryPolicy = new RetryPolicy(new RandomGenerator() {
             @Override public long nextLong()    { return 0L; }
             @Override public double nextDouble() { return 0.0; }
         });
-        service = new HandleJobResultService(jobRepository, retryPolicy, passThroughRunner());
+        service = new HandleJobResultService(
+                jobRepository, deadLetterRepository, retryPolicy, passThroughRunner());
     }
 
     /** Runs the supplied work immediately, mirroring a committed transaction. */
@@ -91,6 +97,7 @@ class HandleJobResultServiceTest {
         assertThat(service.handle(failure())).isEqualTo(Disposition.RETRY_SCHEDULED);
         verify(jobRepository).rescheduleForRetry(eq(JOB_ID), any(Instant.class), eq("boom"));
         verify(jobRepository, never()).failPermanently(any(), any());
+        verify(deadLetterRepository, never()).save(any());
     }
 
     @Test
@@ -102,6 +109,23 @@ class HandleJobResultServiceTest {
         assertThat(service.handle(failure())).isEqualTo(Disposition.FAILED_EXHAUSTED);
         verify(jobRepository).failPermanently(JOB_ID, "boom");
         verify(jobRepository, never()).rescheduleForRetry(any(), any(), any());
+        verify(deadLetterRepository).save(any(DeadLetter.class));
+    }
+
+    @Test
+    void exhaustionWritesDeadLetterWithJobDetails() {
+        when(jobRepository.findById(JOB_ID)).thenReturn(Optional.of(inFlightJob(4, 5)));
+        when(jobRepository.failPermanently(JOB_ID, "boom")).thenReturn(1);
+
+        service.handle(failure());
+
+        ArgumentCaptor<DeadLetter> captor = ArgumentCaptor.forClass(DeadLetter.class);
+        verify(deadLetterRepository).save(captor.capture());
+        DeadLetter saved = captor.getValue();
+        assertThat(saved.getJobId()).isEqualTo(JOB_ID);
+        assertThat(saved.getPayload()).isEqualTo("{}");
+        assertThat(saved.getFinalError()).isEqualTo("boom");
+        assertThat(saved.getLastAttemptAt()).isNotNull();
     }
 
     @Test
@@ -146,5 +170,7 @@ class HandleJobResultServiceTest {
         when(jobRepository.failPermanently(JOB_ID, "boom")).thenReturn(0);
 
         assertThat(service.handle(failure())).isEqualTo(Disposition.IGNORED);
+        // The guarded update lost the race, so no dead-letter row must be written.
+        verify(deadLetterRepository, never()).save(any());
     }
 }
